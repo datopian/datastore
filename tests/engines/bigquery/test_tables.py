@@ -2562,6 +2562,34 @@ def test_schema_accepts_duration_and_rejects_non_default_geopoint_format() -> No
 # --- year → INT64 ------------------------------------------------------------
 
 
+def test_number_write_snaps_to_the_bignumeric_range() -> None:
+    """An out-of-range number (`1e+40`) is stored as BIGNUMERIC's max /
+    min and an underflowing one (`1e-39`) as ±1e-38, instead of failing
+    the write or storing 0; non-numbers still raise via the plain CAST."""
+    from datastore.infrastructure.engines.bigquery.lib import insert_sql
+
+    sql = insert_sql("`p.d.t`", {"fields": [{"name": "n", "type": "number"}]})
+
+    assert "BIGNUMERIC '1E-38'" in sql and "BIGNUMERIC '-1E-38'" in sql
+    assert "4819967E+38'" in sql and "'-5.7896" in sql
+    assert "ELSE CAST(_v AS BIGNUMERIC) END) FROM UNNEST([JSON_VALUE(r, '$.n')]) AS _v)" in sql
+
+
+def test_unserialisable_numbers_reach_the_cast_as_text() -> None:
+    """`1e+400` arrives as float infinity (serialised as `null`) and a
+    40-digit integer makes the serialiser raise; both are sent as text
+    so the write cast can clamp them."""
+    from datastore.infrastructure.engines.bigquery.lib import unserialisable_numbers_as_text
+
+    schema = {"fields": [{"name": "n", "type": "number"}, {"name": "s", "type": "string"}]}
+    records = [{"n": float("inf"), "s": "a"}, {"n": float("-inf")}, {"n": 1.5}, {"n": 10**39}]
+
+    out = unserialisable_numbers_as_text(schema, records)
+
+    assert out == [{"n": "inf", "s": "a"}, {"n": "-inf"}, {"n": 1.5}, {"n": "1" + "0" * 39}]
+    assert records[0]["n"] == float("inf")  # caller's records untouched
+
+
 def test_year_is_accepted_stored_as_int64_and_filtered_as_integer() -> None:
     from datastore.infrastructure.engines.bigquery.lib import delete_sql, insert_sql
     from datastore.infrastructure.engines.bigquery.types import bigquery_type

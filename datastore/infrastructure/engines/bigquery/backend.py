@@ -66,6 +66,7 @@ from datastore.infrastructure.engines.bigquery.lib import (
     table_options_clause,
     table_to_schema,
     unfiltered_table_name,
+    unserialisable_numbers_as_text,
     update_sql,
 )
 
@@ -548,7 +549,7 @@ class BigQueryBackend(DatastoreBackend):
         """
         if self.client is not None:
             existing = self._read_schema(resource_id)
-            rows = records or []
+            rows = unserialisable_numbers_as_text(schema, records or [])
             if existing is None:
                 self._apply_new_resource(resource_id, schema, rows)
             else:
@@ -592,7 +593,7 @@ class BigQueryBackend(DatastoreBackend):
         if schema is None:
             raise NotFoundError(f"resource {resource_id!r} not found.")
 
-        rows = records or []
+        rows = unserialisable_numbers_as_text(schema, records or [])
         if method == "insert":
             self._insert_records(resource_id, schema, rows)
         elif method == "upsert":

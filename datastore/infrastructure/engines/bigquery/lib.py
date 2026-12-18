@@ -509,7 +509,91 @@ def _json_extract(field: dict) -> str:
         )
     if bq_type == "STRING":
         return f"JSON_VALUE(r, {path})"
+    if bq_type == "BIGNUMERIC":
+        return _clamped_bignumeric(f"JSON_VALUE(r, {path})")
     return f"CAST(JSON_VALUE(r, {path}) AS {bq_type})"
+
+
+# BIGNUMERIC's range: ±(2^255 / 10^38), 38 digits after the decimal point.
+_BIGNUMERIC_DIGITS = "5.789604461865809771178549250434395392663499233282028201972879200395656481996"
+_BIGNUMERIC_MAX = f"{_BIGNUMERIC_DIGITS}7E+38"
+_BIGNUMERIC_MIN = f"-{_BIGNUMERIC_DIGITS}8E+38"
+
+
+_INT64_MIN, _UINT64_MAX = -(2**63), 2**64 - 1
+
+
+def unserialisable_numbers_as_text(schema: dict, records: list) -> list:
+    """`records` with the `number` values the row serialiser can't carry
+    spelled as text, so `_clamped_bignumeric` still gets to clamp them.
+
+    - ±infinity — what a JSON number past float range (`1e+400`) is
+      parsed to — would be written as `null` and stored as NULL without
+      a word. Sent as `"inf"` / `"-inf"`.
+    - an integer past 64 bits (a 40-digit literal) makes the serialiser
+      raise, failing the request with a 500. Sent as its digits.
+
+    The input list and its records are never mutated; a record is copied
+    only when it needs the change.
+    """
+    cols = [f["name"] for f in schema.get("fields") or () if f.get("type") == "number"]
+    if not cols:
+        return records
+    inf = float("inf")
+    out = records
+    for i, record in enumerate(records):
+        if not isinstance(record, dict):
+            continue
+        for col in cols:
+            value = record.get(col)
+            kind = value.__class__
+            if kind is float and (value == inf or value == -inf):
+                text = "inf" if value > 0 else "-inf"
+            elif kind is int and not _INT64_MIN <= value <= _UINT64_MAX:
+                text = str(value)
+            else:
+                continue
+            if out is records:
+                out = list(records)
+            if out[i] is record:
+                out[i] = dict(record)
+            out[i][col] = text
+    return out
+
+
+def _clamped_bignumeric(value: str) -> str:
+    """Cast the string expression `value` to BIGNUMERIC, snapping to the
+    nearest value the type can hold instead of failing or losing it.
+
+    A plain `CAST` rounds extra decimals to 38 places and raises on
+    anything past ±5.79e38, so one oversized number (`1e+40`) rejected
+    the whole request and a tiny one (`1e-39`) was stored as 0. Here:
+
+    - a non-zero input that rounds to 0 is stored as ±1e-38, the
+      smallest non-zero value. The mantissa regex tells a real zero
+      (`0`, `0.0`, `0e5`) from an underflow. This is deliberately not
+      decimal rounding: `1e-39` is stored 10× larger than sent.
+    - an input past the range is stored as the type's max / min. The
+      FLOAT64 probe only decides its sign.
+
+    The final `CAST` is reached only for input that isn't a number at
+    all (`"abc"`, `""`, `nan`) and raises the same `Invalid BIGNUMERIC
+    value` error as a plain cast.
+    """
+    # `value` is bound once as `_v` (a one-element UNNEST): repeating the
+    # JSON extraction in every branch measured ~2.5× the slot time of a
+    # plain cast, binding it ~1.3×. The fast path comes first — a value
+    # that fits and isn't zero, i.e. nearly every value.
+    cast = "SAFE_CAST(_v AS BIGNUMERIC)"
+    tiny = "IF(STARTS_WITH(_v, '-'), BIGNUMERIC '-1E-38', BIGNUMERIC '1E-38')"
+    return (
+        f"(SELECT COALESCE(NULLIF({cast}, 0), CASE "
+        f"WHEN {cast} = 0 "
+        f"THEN IF(REGEXP_CONTAINS(_v, '^[+-]?[0.]*[1-9]'), {tiny}, BIGNUMERIC '0') "
+        f"WHEN SAFE_CAST(_v AS FLOAT64) > 0 THEN BIGNUMERIC '{_BIGNUMERIC_MAX}' "
+        f"WHEN SAFE_CAST(_v AS FLOAT64) < 0 THEN BIGNUMERIC '{_BIGNUMERIC_MIN}' "
+        f"ELSE CAST(_v AS BIGNUMERIC) END) FROM UNNEST([{value}]) AS _v)"
+    )
 
 
 # ── 6. SQL parsing utilities (sqlglot) ──────────────────────────────────────
