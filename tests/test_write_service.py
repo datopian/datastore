@@ -15,6 +15,7 @@ import pytest
 from datastore.core.config import Config
 from datastore.core.exceptions import ValidationError
 from datastore.infrastructure.engines.base import InfoResult
+from datastore.services.read import with_system_fields
 from datastore.services.write import (
     create_datastore,
     delete_datastore,
@@ -117,6 +118,11 @@ def test_new_resource_creates_via_ckan() -> None:
     assert ctx.ckan.created[0]["package_id"] == "pkg-1"
 
 
+def _synced(schema: dict[str, Any]) -> dict[str, Any]:
+    """`schema` as the CKAN sync writes it: system columns included."""
+    return with_system_fields(schema, include_updated_at=True)
+
+
 def test_create_syncs_schema_to_ckan_resource() -> None:
     """After the table write, the resource is patched with the schema and a
     refreshed `last_modified`, so CKAN metadata stays in sync with the
@@ -136,7 +142,7 @@ def test_create_syncs_schema_to_ckan_resource() -> None:
     assert len(ctx.ckan.patched) == 1
     rid, patch = ctx.ckan.patched[0]
     assert rid == "res-1"
-    assert patch["schema"] == schema
+    assert patch["schema"] == _synced(schema)
     assert isinstance(patch["last_modified"], str) and patch["last_modified"]
     assert patch["url"].endswith("/res-1")
 
@@ -160,7 +166,7 @@ def test_create_on_non_datastore_resource_syncs_schema_only(url_type: str | None
 
     rid, patch = ctx.ckan.patched[0]
     assert rid == "res-1"
-    assert patch == {"schema": schema}
+    assert patch == {"schema": _synced(schema)}
 
 
 def test_create_new_resource_also_syncs_schema() -> None:
@@ -179,7 +185,7 @@ def test_create_new_resource_also_syncs_schema() -> None:
 
     rid, patch = ctx.ckan.patched[0]
     assert rid == "new-res-id"  # id returned by resource_create
-    assert patch["schema"] == schema
+    assert patch["schema"] == _synced(schema)
     assert patch["last_modified"]  # the datastore owns a resource it created
     assert patch["url"].endswith("/new-res-id")
 
@@ -280,7 +286,7 @@ def test_delete_columns_syncs_new_schema_to_ckan(
 
     rid, patch = ctx.ckan.patched[0]
     assert rid == "res-1"
-    assert patch["schema"] == new_schema
+    assert patch["schema"] == _synced(new_schema)
     assert patch["last_modified"]
 
 

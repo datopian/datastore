@@ -12,19 +12,18 @@ import json
 
 import pytest
 from datastore.analytics import action_name
-from datastore.core.constants import DUMP_PREFIX
-from datastore.services.metadata import (
-    _ID_FIELD,
-    _UPDATED_AT_FIELD,
-    _csv_cell,
-    _with_system_fields,
-)
+from datastore.core.constants import DUMP_PREFIX, SYSTEM_FIELD_INFO
+from datastore.services.metadata import _csv_cell
+from datastore.services.read import with_system_fields
 from fastapi.testclient import TestClient
 
 from tests.conftest import FakeCKAN
 
 RESOURCE_ID = "balancing_auction_results_2025"
 TABLE_SCHEMA_URL = f"{DUMP_PREFIX}/{RESOURCE_ID}/table_schema"
+
+_ID_FIELD = {**SYSTEM_FIELD_INFO["_id"], "type": "integer"}
+_UPDATED_AT_FIELD = {**SYSTEM_FIELD_INFO["_updated_at"], "type": "datetime"}
 
 SCHEMA = {
     "fields": [
@@ -82,33 +81,34 @@ def test_table_schema_csv_has_a_row_per_field(client: TestClient, seeded: FakeCK
         'attachment; filename="Auction Results_table_schema.csv"'
     )
     header, *rows = _csv_rows(response.content)
-    assert header == ["name", "type", "title", "description", "constraints", "unit"]
+    assert header == [
+        "name",
+        "type",
+        "title",
+        "description",
+        "comment",
+        "example",
+        "unit",
+        "constraints",
+    ]
+
+    def system_row(field: dict) -> list[str]:
+        return [field.get(column, "") for column in header]
+
     assert rows == [
-        [
-            "_id",
-            "integer",
-            "Row ID",
-            "System generated. Row identifier assigned by the datastore.",
-            "",
-            "",
-        ],
+        system_row(_ID_FIELD),
         [
             "auction_id",
             "integer",
             "Auction ID",
             "Unique auction identifier.",
+            "",
+            "",
+            "",
             '{"required":true}',
-            "",
         ],
-        ["product_code", "string", "", "", "", "N/A"],
-        [
-            "_updated_at",
-            "datetime",
-            "Row last updated",
-            "System generated. When the row was last inserted or changed (UTC).",
-            "",
-            "",
-        ],
+        ["product_code", "string", "", "", "", "", "N/A", ""],
+        system_row(_UPDATED_AT_FIELD),
     ]
 
 
@@ -127,7 +127,7 @@ def test_table_schema_json_is_the_schema_plus_system_columns(
 
 
 def test_system_fields_follow_include_updated_at() -> None:
-    assert _with_system_fields(SCHEMA, include_updated_at=False)["fields"] == [
+    assert with_system_fields(SCHEMA, include_updated_at=False)["fields"] == [
         _ID_FIELD,
         *SCHEMA["fields"],
     ]
@@ -138,9 +138,11 @@ def test_system_fields_replace_declared_ones() -> None:
     unmanaged table) doesn't list it twice."""
     schema = {"fields": [{"name": "_id", "type": "string"}, {"name": "a", "type": "string"}]}
 
-    names = [f["name"] for f in _with_system_fields(schema, include_updated_at=True)["fields"]]
+    fields = with_system_fields(schema, include_updated_at=True)["fields"]
 
-    assert names == ["_id", "a", "_updated_at"]
+    assert [f["name"] for f in fields] == ["_id", "a", "_updated_at"]
+    # The declared entry is replaced by the service's default dictionary.
+    assert fields[0] == _ID_FIELD
 
 
 def test_table_schema_without_schema_is_header_only(client: TestClient) -> None:

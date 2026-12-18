@@ -99,7 +99,4 @@ def stringify_cells_at(
         yield from records
         return
     for row in records:
-        yield tuple(
-            str(v) if i in positions and v is not None else v
-            for i, v in enumerate(row)
-        )
+        yield tuple(str(v) if i in positions and v is not None else v for i, v in enumerate(row))

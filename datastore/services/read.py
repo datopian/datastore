@@ -223,9 +223,8 @@ def enrich_schema(
 ) -> dict[str, Any]:
     """Overlay publisher + system-column metadata onto the engine schema.
     Publisher wins on everything except `type`/`format`. `_id` and
-    `_updated_at` get service-provided docs when the publisher hasn't
-    described them. On name collisions across multiple resources,
-    first-match wins (FROM order).
+    `_updated_at` always get the service-provided docs. On name
+    collisions across multiple resources, first-match wins (FROM order).
     """
     if isinstance(resources, dict):
         resources = [resources]
@@ -235,8 +234,9 @@ def enrich_schema(
             name = src.get("name")
             if name:
                 sources.setdefault(name, src)
-    for name, src in SYSTEM_FIELD_INFO.items():
-        sources.setdefault(name, src)
+    # System columns always carry the service's own dictionary — a CKAN
+    # schema may list them too, typically with every property blank.
+    sources.update(SYSTEM_FIELD_INFO)
 
     merged_fields: list[dict[str, Any]] = []
     for field in table_schema.get("fields") or ():
@@ -244,10 +244,29 @@ def enrich_schema(
         if src is None:
             merged_fields.append(field)
             continue
-        merged_fields.append(
-            {**src, **{k: field[k] for k in ("type", "format") if k in field}}
-        )
+        merged_fields.append({**src, **{k: field[k] for k in ("type", "format") if k in field}})
     return {**table_schema, "fields": merged_fields}
+
+
+_SYSTEM_FIELD_TYPES = {"_id": "integer", "_updated_at": "datetime"}
+
+
+def with_system_fields(schema: dict[str, Any], *, include_updated_at: bool) -> dict[str, Any]:
+    """`schema` with the engine-managed columns listed where reads put
+    them: `_id` first, `_updated_at` (when the engine adds it) last.
+    """
+    fields = [f for f in schema.get("fields") or () if isinstance(f, dict)]
+    user = [f for f in fields if f.get("name") not in SYSTEM_FIELD_INFO]
+    if not user:
+        return schema
+
+    def system(name: str) -> dict[str, Any]:
+        # Always the service's own dictionary: an entry the schema already
+        # carries for a system column (often a bare `{name, type}`) is dropped.
+        return {**SYSTEM_FIELD_INFO[name], "type": _SYSTEM_FIELD_TYPES[name]}
+
+    tail = [system("_updated_at")] if include_updated_at else []
+    return {**schema, "fields": [system("_id"), *user, *tail]}
 
 
 def _ensure_allowed_sql_functions(
@@ -294,6 +313,7 @@ async def info_datastore(
         ckan_schema = (data_dict.get("resource") or {}).get("schema")
         if ckan_schema:
             schema = ckan_schema
+    schema = with_system_fields(schema, include_updated_at=context.config.INCLUDE_UPDATED_AT)
     fields, primary_key = frictionless_schema_to_fields(schema)
 
     if "primary_key" in meta and primary_key != meta["primary_key"]:

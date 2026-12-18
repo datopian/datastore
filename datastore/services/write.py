@@ -17,6 +17,7 @@ from datastore.schemas.responses import (
     DatastoreUpsertResponse,
 )
 from datastore.schemas.validators import frictionless_schema_to_fields
+from datastore.services.read import with_system_fields
 
 if TYPE_CHECKING:  # type-only — no runtime import from api/
     from datastore.api.context import RequestContext
@@ -52,8 +53,7 @@ def _check_primary_keys_populated(
         ]
         if empty:
             messages.append(
-                f"Record {index}: missing value for primary key column(s): "
-                + ", ".join(empty)
+                f"Record {index}: missing value for primary key column(s): " + ", ".join(empty)
             )
     return messages
 
@@ -138,7 +138,8 @@ async def _sync_resource_to_ckan(
 
     - `schema=<dict>` — an op that (re)defines columns (`datastore_create`,
       or a `datastore_delete` column drop): mirror it so CKAN matches the
-      BigQuery table.
+      BigQuery table, engine-managed `_id` / `_updated_at` included — the
+      same field list `datastore_info` reports.
     - `table_dropped=True` — a whole-table drop: mark the resource
       `datastore_active=False`, as CKAN's own datastore does. Unless the
       resource is an upload (`url_type="upload"`, whose file outlives the
@@ -161,7 +162,9 @@ async def _sync_resource_to_ckan(
             patch["schema"] = None
             patch["url"] = None
     elif schema is not None:
-        patch["schema"] = schema
+        patch["schema"] = with_system_fields(
+            schema, include_updated_at=context.config.INCLUDE_UPDATED_AT
+        )
     if dump_url is not None and owned:
         patch["url"] = dump_url
     if patch:

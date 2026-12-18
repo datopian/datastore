@@ -473,4 +473,7 @@ def test_forced_create_on_upload_keeps_url_and_last_modified(
     resource = fake_ckan.resources["ro-res"]
     assert resource["url"] == "flows.csv"
     assert resource["last_modified"] == "2026-01-01T00:00:00"
-    assert resource["schema"]["fields"][0]["title"] == "Auction"
+    # The synced schema carries the system columns around the user's.
+    names = [f["name"] for f in resource["schema"]["fields"]]
+    assert names == ["_id", "auction_id", "_updated_at"]
+    assert resource["schema"]["fields"][1]["title"] == "Auction"

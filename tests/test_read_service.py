@@ -28,6 +28,7 @@ from datastore.infrastructure.engines.bigquery import BigQueryBackend
 from datastore.services.read import (
     _build_pagination_links,
     dump_sql_datastore,
+    enrich_schema,
     info_datastore,
     search_datastore,
 )
@@ -109,7 +110,7 @@ def test_include_total_true_emits_total_records() -> None:
     body = _call(data_dict_overrides={"include_total": True})
     # Placeholder engine yields total=0 when include_total=True.
     assert body["result"]["total_records"] == 0
-    assert "total" not in body["result"]   # old key must not leak back in
+    assert "total" not in body["result"]  # old key must not leak back in
 
 
 def test_include_total_false_omits_total_records() -> None:
@@ -472,13 +473,44 @@ def _info(
         return asyncio.run(info_datastore(ctx, data_dict))
 
 
+def _user_fields(schema: dict[str, Any]) -> list[dict[str, Any]]:
+    return [f for f in schema["fields"] if f["name"] not in ("_id", "_updated_at")]
+
+
+def test_enrich_schema_uses_default_dictionary_for_system_columns() -> None:
+    """A CKAN schema that lists `_id` with blank properties must not
+    blank out the service's dictionary on search responses."""
+    engine = {"fields": [{"name": "_id", "type": "integer"}]}
+    resource = {"schema": {"fields": [{"name": "_id", "title": "", "type": "integer"}]}}
+
+    out = enrich_schema(engine, resource)
+
+    assert out["fields"][0]["title"] == "Record Identifier"
+
+
+def test_info_adds_system_columns_around_the_user_fields() -> None:
+    """`_id` first, `_updated_at` last, on both `schema` and `fields`,
+    carrying the same docs `datastore_search` attaches to them."""
+    out = _info(auth_type="ckan", resource={"schema": _CKAN_SCHEMA})
+
+    names = [f["name"] for f in out.schema["fields"]]
+    assert names == ["_id", "auction_id", "product_code", "_updated_at"]
+    assert out.schema["fields"][0]["type"] == "integer"
+    assert out.schema["fields"][0]["title"] == "Record Identifier"
+    assert out.schema["fields"][-1]["type"] == "datetime"
+    assert out.fields[0]["info"]["title"] == "Record Identifier"
+    assert out.fields[-1]["info"]["title"] == "Last Updated Timestamp"
+    # The caller's schema dict is not mutated.
+    assert [f["name"] for f in _CKAN_SCHEMA["fields"]] == ["auction_id", "product_code"]
+
+
 def test_info_ckan_schema_overrides_fields_and_primary_key() -> None:
     """CKAN's schema wins → `schema`, `fields`, and `meta.primary_key`
     all describe the same descriptor."""
     out = _info(auth_type="ckan", resource={"schema": _CKAN_SCHEMA})
 
-    assert out.schema == _CKAN_SCHEMA
-    assert [f["id"] for f in out.fields] == ["auction_id", "product_code"]
+    assert _user_fields(out.schema) == _CKAN_SCHEMA["fields"]
+    assert [f["id"] for f in out.fields] == ["_id", "auction_id", "product_code", "_updated_at"]
     assert out.meta["primary_key"] == ["auction_id", "product_code"]
     # Untouched engine metadata survives the override.
     assert out.meta["total_records"] == 7
@@ -499,7 +531,7 @@ def test_info_falls_back_to_engine_schema_when_ckan_has_none() -> None:
     """No `schema` on the CKAN record → engine schema + engine key."""
     out = _info(auth_type="ckan", resource={"id": "res-1"})
 
-    assert out.schema == _ENGINE_SCHEMA
+    assert _user_fields(out.schema) == _ENGINE_SCHEMA["fields"]
     assert out.meta["primary_key"] == ["auction_id"]
 
 
@@ -507,7 +539,7 @@ def test_info_non_ckan_auth_ignores_resource_schema() -> None:
     """Under JWT / anonymous the engine is the only source of truth."""
     out = _info(auth_type="anonymous", resource={"schema": _CKAN_SCHEMA})
 
-    assert out.schema == _ENGINE_SCHEMA
+    assert _user_fields(out.schema) == _ENGINE_SCHEMA["fields"]
     assert out.meta["primary_key"] == ["auction_id"]
 
 
