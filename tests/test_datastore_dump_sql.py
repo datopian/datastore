@@ -184,6 +184,32 @@ def test_cache_miss_dry_runs_then_exports() -> None:
     assert "ORDER BY" not in export_sql
 
 
+def test_quoted_literal_is_coerced_to_the_column_type() -> None:
+    """Postgres coerces `"Zone" = '10'` to the column's type; BigQuery
+    rejects it. The export already loads the referenced tables, so their
+    column types reach the translator and the dry run sees a number."""
+    new_blob = _blob("dumps/h/csv/rev_000.csv", "https://fresh")
+    backend, storage_client = _engine_with_storage([])
+    backend.config.BIGQUERY_TRANSLATE_PG_SQL = True
+    backend.client.get_table.return_value.schema = [
+        _bq_field("Zone", "NUMERIC"),
+        _bq_field("Delivery Date", "DATE"),
+    ]
+    bucket_obj = storage_client.bucket.return_value
+    bucket_obj.list_blobs.side_effect = [[], [new_blob], [new_blob]]
+    backend.client.query.side_effect = [_dry_job(), _export_job()]
+
+    _run(
+        backend,
+        sql="""SELECT * FROM "res1" WHERE "Zone" = '10' """
+        """AND "Delivery Date" >= '2026-11-28T00:00:00Z'""",
+    )
+
+    dry_sql = backend.client.query.call_args_list[0].args[0]
+    assert "`Zone` = 10" in dry_sql
+    assert "`Delivery Date` >= '2026-11-28'" in dry_sql
+
+
 def test_cache_prefix_matches_qhash_and_table_rev_scheme() -> None:
     """Pre-check prefix is `dumps/<sha256(qualified sql)[:16]>/
     <fmt>/<sha256(rid:modified_us pairs)[:16]>/`."""

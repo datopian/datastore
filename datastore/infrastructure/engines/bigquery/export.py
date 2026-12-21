@@ -42,6 +42,7 @@ from datastore.core.exceptions import (
 from datastore.core.helper import content_disposition
 from datastore.infrastructure.engines.bigquery.lib import (
     format_select_column,
+    merge_column_types,
     qualify_table_refs,
     table_to_schema,
 )
@@ -194,20 +195,30 @@ async def dump_sql(
 
     bucket = _get_export_bucket(backend)
 
+    tables = {rid: await _get_table(backend, rid) for rid in resource_ids}
+
+    # The tables are loaded anyway (for the cache revision), so their
+    # column types cost nothing here: hand them to the translator so a
+    # quoted literal is coerced to the column's type as Postgres does
+    # (`"Zone" = '10'`). `search_sql` only looks them up after a rejection.
+    try:
+        column_types = merge_column_types(tables.values())
+    except Exception:
+        column_types = {}
+
     try:
         qualified_sql = qualify_table_refs(
             sql,
             project=backend.config.BIGQUERY_PROJECT,
             dataset=backend.config.BIGQUERY_DATASET,
             translate=backend.config.BIGQUERY_TRANSLATE_PG_SQL,
+            column_types=column_types,
         )
     except Exception as e:
         raise ServerError(
             "the SQL could not be prepared for execution",
             detail=f"failed to qualify table references in SQL: {e}",
         ) from e
-
-    tables = {rid: await _get_table(backend, rid) for rid in resource_ids}
 
     # Deterministic SQL over tables with known versions → stable rev.
     cacheable = not (set(function_names) & _NON_DETERMINISTIC_SQL_FUNCTIONS) and all(

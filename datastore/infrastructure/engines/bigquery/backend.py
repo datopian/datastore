@@ -55,9 +55,11 @@ from datastore.infrastructure.engines.bigquery.lib import (
     insert_guarded_sql,
     insert_sql,
     legacy_geo_columns,
+    merge_column_types,
     merge_sql,
     normalize_pk,
     qualify_table_refs,
+    referenced_table_names,
     reject_unsupported_type_changes,
     schema_diff,
     set_table_options_sql,
@@ -753,12 +755,6 @@ class BigQueryBackend(DatastoreBackend):
         unfiltered `COUNT(*)` for plain SELECTs, else
         `COUNT(*) FROM (...)`; COUNT failures are non-fatal.
         """
-        from itertools import islice
-
-        from datastore.infrastructure.engines.bigquery.types import (
-            frictionless_type_from_bigquery,
-        )
-
         if self.client is None:
             return SearchResult(
                 schema={"fields": []},
@@ -771,18 +767,75 @@ class BigQueryBackend(DatastoreBackend):
                 "datastore_search_sql must run on a read-only engine; got mode=" + repr(self.mode)
             )
 
+        try:
+            return self._run_search_sql(sql, limit)
+        except ValidationError:
+            # BigQuery refused the query. Postgres would have coerced a
+            # quoted literal to the column's type (`"Zone" = '10'`,
+            # `"date_col" >= '2026-11-01T00:00:00'`); retry once with the
+            # table schemas in hand so the translator can do the same.
+            # Only rejected queries pay for the schema lookup.
+            retried = self._retry_search_sql_with_column_types(sql, limit)
+            if retried is None:
+                raise
+            return retried
+
+    def _retry_search_sql_with_column_types(self, sql: str, limit: int) -> SearchResult | None:
+        """Re-run a rejected query with schema-aware translation.
+
+        Returns `None` when there is nothing new to try - translation is
+        off, the schemas are unavailable, they do not change the SQL - or
+        when the retry is rejected as well, so the caller re-raises the
+        original error.
+        """
+        if not self.config.BIGQUERY_TRANSLATE_PG_SQL:
+            return None
+        try:
+            column_types = self._column_types(referenced_table_names(sql))
+            if not column_types:
+                return None
+            plain = self._qualify_search_sql(sql)
+            typed = self._qualify_search_sql(sql, column_types)
+            if typed == plain:
+                return None
+            result = self._run_search_sql(sql, limit, column_types)
+        except Exception as e:
+            log.debug("search_sql schema-aware retry did not help: %s", e)
+            return None
+        log.info("search_sql succeeded after coercing literals to column types: %r", sql)
+        return result
+
+    def _column_types(self, table_names: list[str]) -> dict[str, str]:
+        """BigQuery type per column name across `table_names` (one `tables.get` each)."""
+        prefix = f"{self.config.BIGQUERY_PROJECT}.{self.config.BIGQUERY_DATASET}"
+        return merge_column_types(self.client.get_table(f"{prefix}.{name}") for name in table_names)
+
+    def _qualify_search_sql(self, sql: str, column_types: dict[str, str] | None = None) -> str:
+        return qualify_table_refs(
+            sql,
+            project=self.config.BIGQUERY_PROJECT,
+            dataset=self.config.BIGQUERY_DATASET,
+            translate=self.config.BIGQUERY_TRANSLATE_PG_SQL,
+            column_types=column_types,
+        )
+
+    def _run_search_sql(
+        self, sql: str, limit: int, column_types: dict[str, str] | None = None
+    ) -> SearchResult:
+        """Qualify, translate and execute one attempt of `search_sql`."""
+        from itertools import islice
+
+        from datastore.infrastructure.engines.bigquery.types import (
+            frictionless_type_from_bigquery,
+        )
+
         # User refers to tables by their CKAN resource_id; BigQuery
         # needs a fully-qualified `project.dataset.table` reference
         # with backticks. The qualifier walks the AST, prepends the
         # configured project + dataset to every non-CTE table ref,
         # and re-emits as BigQuery dialect.
         try:
-            qualified_sql = qualify_table_refs(
-                sql,
-                project=self.config.BIGQUERY_PROJECT,
-                dataset=self.config.BIGQUERY_DATASET,
-                translate=self.config.BIGQUERY_TRANSLATE_PG_SQL,
-            )
+            qualified_sql = self._qualify_search_sql(sql, column_types)
         except Exception as e:
             raise ServerError(
                 "the SQL could not be prepared for execution",
