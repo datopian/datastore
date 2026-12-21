@@ -496,3 +496,350 @@ def test_timestamp_seconds_fix_skips_string_literals() -> None:
     out, notes = _translate(sql)
     assert "'TIMESTAMP_SECONDS(x / 1000)'" in out
     assert not any("TIMESTAMP_MILLIS" in n for n in notes)
+
+
+# --- schema-aware literal coercion ------------------------------------------
+#
+# Postgres coerces an untyped string literal to the type of the column it
+# is compared with; BigQuery does not. Every case below is a query shape
+# that succeeds on the Postgres-backed production API and was rejected by
+# BigQuery. `column_types` carries the BigQuery column types of the
+# referenced tables.
+
+_TYPES = {
+    "_id": "INTEGER",
+    "Zone": "NUMERIC",
+    "clearedVolume": "FLOAT",
+    "Delivery Date": "DATE",
+    "GDATETIME": "TIMESTAMP",
+    "Status": "STRING",
+}
+
+
+def _typed(sql: str) -> str:
+    out, _ = translate_pg_to_bq(sql, enabled=True, column_types=_TYPES)
+    sqlglot.parse_one(out, dialect="bigquery")  # must stay valid BigQuery
+    return out
+
+
+def test_quoted_number_against_numeric_column_becomes_number() -> None:
+    out = _typed("""SELECT * FROM "t" WHERE "Zone" = '10' AND "_id" >= '6198966'""")
+    assert "`Zone` = 10" in out
+    assert "`_id` >= 6198966" in out
+
+
+def test_quoted_decimal_and_negative_numbers() -> None:
+    out = _typed("""SELECT * FROM "t" WHERE "clearedVolume" != '0.0' AND "Zone" > '-1'""")
+    assert "`clearedVolume` <> 0.0" in out
+    assert "`Zone` > -1" in out
+
+
+def test_quoted_number_on_the_left_side_and_in_list_and_between() -> None:
+    out = _typed(
+        """SELECT * FROM "t" WHERE '5' < "_id" AND "Zone" IN ('1', '2') """
+        """AND "_id" BETWEEN '10' AND '20'"""
+    )
+    assert "5 < `_id`" in out
+    assert "`Zone` IN (1, 2)" in out
+    assert "`_id` BETWEEN 10 AND 20" in out
+
+
+def test_non_numeric_string_against_numeric_column_left_alone() -> None:
+    out = _typed("""SELECT * FROM "t" WHERE "Zone" = 'abc'""")
+    assert "`Zone` = 'abc'" in out
+
+
+def test_column_retyped_by_a_select_alias_is_left_alone() -> None:
+    # The CTE re-types "Zone" as text under the same name, so the outer
+    # comparison is text = text and must keep its quotes.
+    out = _typed(
+        """WITH z AS (SELECT "Zone"::text AS "Zone" FROM "t") """
+        """SELECT * FROM z WHERE "Zone" = '10'"""
+    )
+    assert "`Zone` = '10'" in out
+
+
+def test_string_column_literals_untouched() -> None:
+    out = _typed("""SELECT * FROM "t" WHERE "Status" = '10'""")
+    assert "`Status` = '10'" in out
+
+
+@pytest.mark.parametrize(
+    "literal",
+    [
+        "2026-11-01T00:00:00",
+        "2026-11-01T00:00:00Z",
+        "2026-11-01T00:00:00.000Z",
+        "2026-11-01 00:00:00",
+        "2026-11-01T23:59:59.999Z",
+        "01-Nov-2026",
+        "01-NOV-2026",
+        "01-Nov-26",
+        "1 November 2026",
+        "20261101",
+    ],
+)
+def test_date_column_literal_reduced_to_iso_date(literal: str) -> None:
+    out = _typed(f"""SELECT * FROM "t" WHERE "Delivery Date" >= '{literal}'""")
+    assert "`Delivery Date` >= '2026-11-01'" in out
+
+
+def test_date_column_plain_iso_date_unchanged() -> None:
+    out = _typed("""SELECT * FROM "t" WHERE "Delivery Date" >= '2026-11-01'""")
+    assert "`Delivery Date` >= '2026-11-01'" in out
+
+
+def test_date_column_unparseable_literal_left_alone() -> None:
+    out = _typed("""SELECT * FROM "t" WHERE "Delivery Date" = 'not a date'""")
+    assert "`Delivery Date` = 'not a date'" in out
+
+
+def test_table_qualified_date_column_is_coerced() -> None:
+    out = _typed(
+        """SELECT * FROM "t" WHERE "t"."Delivery Date" >= '2026-12-16T00:00:00' """
+        """AND "t"."Delivery Date" < '2026-12-19T00:00:00'"""
+    )
+    assert "`Delivery Date` >= '2026-12-16'" in out
+    assert "`Delivery Date` < '2026-12-19'" in out
+
+
+def test_date_column_against_current_date_not_wrapped_in_timestamp() -> None:
+    out = _typed("""SELECT * FROM "t" WHERE "Delivery Date" >= CURRENT_DATE""")
+    assert "TIMESTAMP(" not in out
+    out = _typed("""SELECT * FROM "t" WHERE "Delivery Date" >= CURRENT_DATE - 30""")
+    assert "TIMESTAMP(" not in out
+    assert "DATE_SUB(CURRENT_DATE, INTERVAL 30 DAY)" in out
+
+
+def test_timestamp_column_against_current_date_still_wrapped() -> None:
+    out = _typed("""SELECT * FROM "t" WHERE "GDATETIME" > CURRENT_DATE - 1""")
+    assert "TIMESTAMP(DATE_SUB(CURRENT_DATE, INTERVAL 1 DAY))" in out
+
+
+def test_timestamp_literal_without_seconds_gets_seconds() -> None:
+    out = _typed(
+        """SELECT * FROM "t" WHERE "GDATETIME" >= '2026-12-13 09:30' """
+        """AND "GDATETIME" <= '2026-12-13T13:00'"""
+    )
+    assert "`GDATETIME` >= '2026-12-13 09:30:00'" in out
+    assert "`GDATETIME` <= '2026-12-13T13:00:00'" in out
+
+
+def test_timestamp_literal_with_seconds_unchanged() -> None:
+    out = _typed("""SELECT * FROM "t" WHERE "GDATETIME" >= '2026-12-13T09:30:00.000Z'""")
+    assert "'2026-12-13T09:30:00.000Z'" in out
+
+
+def test_explicit_timestamp_cast_drives_coercion_without_schema() -> None:
+    # No column_types: the `::timestamp` cast alone says what the literal is.
+    out, _ = _translate(
+        """SELECT * FROM "t" WHERE "DATETIME"::timestamp >= '2026-12-06 23:00'"""
+    )
+    assert "'2026-12-06 23:00:00'" in out
+
+
+def test_without_column_types_literals_are_untouched() -> None:
+    out, _ = _translate("""SELECT * FROM "t" WHERE "Zone" = '10'""")
+    assert "`Zone` = '10'" in out
+
+
+def test_coercion_reported_in_notes() -> None:
+    _, notes = translate_pg_to_bq(
+        """SELECT * FROM "t" WHERE "Zone" = '10'""", enabled=True, column_types=_TYPES
+    )
+    assert any("column type" in n for n in notes)
+
+
+# --- ORDER BY (a, b) ---------------------------------------------------------
+
+
+def test_order_by_row_constructor_is_flattened() -> None:
+    out, notes = _translate(
+        """SELECT * FROM "t" ORDER BY ("auctionProduct", "deliveryStart") LIMIT 5"""
+    )
+    assert "ORDER BY `auctionProduct` NULLS LAST, `deliveryStart` NULLS LAST" in out
+    assert any("ORDER BY" in n for n in notes)
+
+
+def test_order_by_row_constructor_desc_applies_to_every_column() -> None:
+    out, _ = _translate("""SELECT * FROM "t" ORDER BY ("a", "b") DESC, "c" """)
+    assert "ORDER BY `a` DESC NULLS FIRST, `b` DESC NULLS FIRST, `c` NULLS LAST" in out
+
+
+def test_qualify_table_refs_passes_column_types_through() -> None:
+    out = qualify_table_refs(
+        """SELECT * FROM "t" WHERE "Zone" = '10'""",
+        project="p",
+        dataset="d",
+        column_types=_TYPES,
+    )
+    assert "`Zone` = 10" in out
+    assert "`p`.`d`.`t`" in out
+
+
+# --- date / timestamp + time -------------------------------------------------
+#
+# Postgres defines `date + time` and `timestamp + time` (both give a
+# timestamp); BigQuery has neither operator.
+
+_ADD_BACK = "(TIMESTAMP(`DATE_GMT`) - TIMESTAMP(DATE(`DATE_GMT`)))"
+
+
+def test_timestamp_plus_time_cast_is_rebuilt_from_date_and_time() -> None:
+    out, notes = _translate("""SELECT ("DATE_GMT" + "TIME_GMT"::time) AS d FROM "t" """)
+    assert (
+        "TIMESTAMP(DATETIME(DATE(`DATE_GMT`), CAST(`TIME_GMT` AS TIME))) + " + _ADD_BACK
+    ) in out
+    assert any("date/timestamp + time" in n for n in notes)
+    sqlglot.parse_one(out, dialect="bigquery")
+
+
+def test_date_cast_plus_time_needs_no_time_of_day_added_back() -> None:
+    out, _ = _translate("""SELECT ("DATE_GMT"::date + "TIME_GMT"::time) AS d FROM "t" """)
+    assert "TIMESTAMP(DATETIME(CAST(`DATE_GMT` AS DATE), CAST(`TIME_GMT` AS TIME)))" in out
+    assert "TIMESTAMP(DATE(" not in out
+
+
+def test_date_plus_time_does_not_double_the_parentheses() -> None:
+    out, _ = _translate("""SELECT ("DATE_GMT" + "TIME_GMT"::time) AS d FROM "t" """)
+    assert "((" not in out.split(" + ")[0]
+
+
+def test_time_on_the_left_is_rewritten_too() -> None:
+    out, _ = _translate("""SELECT "TIME_GMT"::time + "DATE_GMT"::date AS d FROM "t" """)
+    assert "TIMESTAMP(DATETIME(CAST(`DATE_GMT` AS DATE), CAST(`TIME_GMT` AS TIME)))" in out
+
+
+def test_time_column_known_from_schema_needs_no_cast() -> None:
+    out, _ = translate_pg_to_bq(
+        """SELECT "d" + "t" AS ts FROM "x" """,
+        enabled=True,
+        column_types={"d": "DATE", "t": "TIME"},
+    )
+    assert "TIMESTAMP(DATETIME(`d`, `t`))" in out
+
+
+def test_date_plus_time_then_interval_and_literal_comparison() -> None:
+    out, _ = _translate(
+        """SELECT * FROM "t" WHERE ("DATE_GMT"::date + "TIME_GMT"::time) >= '2026-11-20T04:21' """
+        """AND "f" >= ("DATE_GMT" + "TIME_GMT"::time) - interval '7200 seconds'"""
+    )
+    # The literal is a timestamp here, so it gets its seconds.
+    assert ">= '2026-11-20T04:21:00'" in out
+    assert "- INTERVAL '7200' SECOND" in out
+    assert "+ CAST(`TIME_GMT` AS TIME)" not in out
+    sqlglot.parse_one(out, dialect="bigquery")
+
+
+def test_number_plus_number_and_time_plus_interval_untouched() -> None:
+    out, _ = _translate("""SELECT "a" + "b" AS s, "t"::time + interval '1 hour' AS u FROM "x" """)
+    assert "`a` + `b`" in out
+    assert "DATETIME(" not in out
+
+
+def test_known_non_date_column_plus_time_untouched() -> None:
+    out, _ = translate_pg_to_bq(
+        """SELECT "n" + "t"::time AS s FROM "x" """,
+        enabled=True,
+        column_types={"n": "INTEGER"},
+    )
+    assert "DATETIME(" not in out
+
+
+# --- timestamp ± INTERVAL in months / years ----------------------------------
+#
+# BigQuery only does calendar arithmetic (MONTH / QUARTER / YEAR) on
+# DATE and DATETIME, never on TIMESTAMP.
+
+
+def test_now_minus_month_interval_goes_through_datetime() -> None:
+    out, notes = _translate(
+        """SELECT * FROM "t" WHERE "DATETIME" >= NOW() - INTERVAL '6 months'"""
+    )
+    assert "TIMESTAMP(DATETIME(CURRENT_TIMESTAMP()) - INTERVAL '6' MONTH)" in out
+    assert any("calendar interval" in n for n in notes)
+    sqlglot.parse_one(out, dialect="bigquery")
+
+
+def test_timestamp_column_plus_year_interval_uses_schema() -> None:
+    out, _ = translate_pg_to_bq(
+        """SELECT "ts" + INTERVAL '1 year' AS d FROM "t" """,
+        enabled=True,
+        column_types={"ts": "TIMESTAMP"},
+    )
+    assert "TIMESTAMP(DATETIME(`ts`) + INTERVAL '1' YEAR)" in out
+
+
+def test_day_interval_and_untyped_column_left_alone() -> None:
+    out, _ = _translate(
+        """SELECT NOW() - INTERVAL '180 days' AS a, "d" - INTERVAL '2 months' AS b FROM "t" """
+    )
+    assert "DATETIME(" not in out
+
+
+# --- EXTRACT(DOW / ISODOW) ----------------------------------------------------
+
+
+def test_isodow_is_rewritten_to_dayofweek_arithmetic() -> None:
+    out, notes = _translate("""SELECT * FROM "t" WHERE date_part('isodow', "d") <= 5""")
+    assert "(MOD(EXTRACT(DAYOFWEEK FROM `d`) + 5, 7) + 1) <= 5" in out
+    assert any("day-of-week" in n for n in notes)
+    sqlglot.parse_one(out, dialect="bigquery")
+
+
+def test_dow_is_zero_based_from_sunday() -> None:
+    out, _ = _translate("""SELECT EXTRACT(dow FROM "d") AS x FROM "t" """)
+    assert "(EXTRACT(DAYOFWEEK FROM `d`) - 1) AS x" in out
+
+
+# --- DISTINCT ON --------------------------------------------------------------
+#
+# sqlglot's own DISTINCT ON → ROW_NUMBER() transform leaves LIMIT/OFFSET
+# inside the de-duplicating subquery (so rows are cut *before* they are
+# de-duplicated), drops the final ORDER BY, and keeps select aliases in the
+# window's ORDER BY, which BigQuery rejects.
+
+
+def test_distinct_on_limit_and_order_apply_after_deduplication() -> None:
+    out, notes = _translate(
+        """SELECT DISTINCT ON ("a") "a", "b" AS x FROM "t" ORDER BY "a", x DESC LIMIT 5 OFFSET 2"""
+    )
+    inner = out[out.index("FROM (") : out.rindex(") AS _t")]
+    assert "LIMIT" not in inner
+    # The alias `x` is resolved to its expression inside the window.
+    assert "PARTITION BY `a` ORDER BY `a` NULLS LAST, `b` DESC NULLS FIRST" in inner
+    assert out.startswith("SELECT `a`, x FROM (")
+    assert out.endswith(
+        "WHERE _row_number = 1 ORDER BY _order_0 NULLS LAST, _order_1 DESC NULLS FIRST "
+        "LIMIT 5 OFFSET 2"
+    )
+    assert any("DISTINCT ON" in n for n in notes)
+    sqlglot.parse_one(out, dialect="bigquery")
+
+
+def test_distinct_on_star_hides_helper_columns() -> None:
+    out, _ = _translate("""SELECT DISTINCT ON ("a") * FROM "t" ORDER BY "a", "b" DESC""")
+    assert out.startswith("SELECT * EXCEPT (_row_number, _order_0, _order_1) FROM (")
+    sqlglot.parse_one(out, dialect="bigquery")
+
+
+def test_distinct_on_without_order_by() -> None:
+    out, _ = _translate("""SELECT DISTINCT ON ("a") "a", "b" FROM "t" LIMIT 3""")
+    assert "ROW_NUMBER() OVER (PARTITION BY `a` ORDER BY `a`" in out
+    assert out.endswith("WHERE _row_number = 1 LIMIT 3")
+
+
+def test_distinct_on_order_by_ordinal_and_expression() -> None:
+    out, _ = _translate(
+        """SELECT DISTINCT ON (date_part('year', "d")) date_part('year', "d")::int AS year, """
+        """"v" AS mw FROM "t" ORDER BY 1, mw DESC"""
+    )
+    assert (
+        "ORDER BY CAST(EXTRACT(YEAR FROM `d`) AS INT64) NULLS LAST, `v` DESC NULLS FIRST" in out
+    )
+    sqlglot.parse_one(out, dialect="bigquery")
+
+
+def test_plain_distinct_untouched() -> None:
+    out, _ = _translate("""SELECT DISTINCT "a" FROM "t" LIMIT 3""")
+    assert out == "SELECT DISTINCT `a` FROM `t` LIMIT 3"

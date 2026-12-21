@@ -2661,3 +2661,162 @@ def test_empty_string_error_from_a_script_is_a_validation_error(mock_client: Mag
     )
     with pytest.raises(ValidationError, match="An empty string is not a valid number"):
         backend.upsert("res-1", [{"id": ""}], method="upsert", include_total=False)
+
+
+# --- search_sql: schema-aware retry -----------------------------------------
+#
+# Postgres coerces a quoted literal to the compared column's type and
+# BigQuery does not, so client queries such as `"Zone" = '10'` are
+# rejected. search_sql retries a rejected query once with the table
+# schemas handed to the translator.
+
+
+def _schema_field(name: str, field_type: str) -> MagicMock:
+    field = MagicMock()
+    field.name = name
+    field.field_type = field_type
+    return field
+
+
+def _rejecting_job() -> MagicMock:
+    job = MagicMock()
+    job.result.side_effect = _BQError(
+        "400 No matching signature for operator = for argument types: NUMERIC, STRING",
+        "invalidQuery",
+    )
+    return job
+
+
+def _ok_job(rows: list[tuple[Any, ...]]) -> MagicMock:
+    row_iter = MagicMock()
+    row_iter.schema = []
+    mocks = []
+    for values in rows:
+        row = MagicMock()
+        row.values.return_value = values
+        mocks.append(row)
+    row_iter.__iter__.return_value = iter(mocks)
+    job = MagicMock()
+    job.result.return_value = row_iter
+    return job
+
+
+def _retry_backend(mock_client: MagicMock) -> BigQueryBackend:
+    backend = _ro_backend(mock_client)
+    backend.config.BIGQUERY_TRANSLATE_PG_SQL = True
+    mock_client.get_table.return_value.schema = [
+        _schema_field("Zone", "NUMERIC"),
+        _schema_field("Delivery Date", "DATE"),
+    ]
+    return backend
+
+
+def _data_queries(mock_client: MagicMock) -> list[str]:
+    return [
+        call[0][0]
+        for call in mock_client.query.call_args_list
+        if not call[0][0].startswith("SELECT COUNT(*) AS n")
+    ]
+
+
+def test_search_sql_retries_rejected_query_with_column_types(
+    mock_client: MagicMock,
+) -> None:
+    backend = _retry_backend(mock_client)
+    # First attempt: COUNT + rejected data query. Retry: COUNT + good data query.
+    mock_client.query.side_effect = [MagicMock(), _rejecting_job(), MagicMock(), _ok_job([(1,)])]
+
+    result = backend.search_sql(
+        """SELECT * FROM "res-1" WHERE "Zone" = '10' """
+        """AND "Delivery Date" >= '2026-11-28T00:00:00Z'""",
+        limit=5,
+    )
+
+    assert list(result.records) == [(1,)]
+    first, second = _data_queries(mock_client)
+    assert "`Zone` = '10'" in first
+    assert "`Zone` = 10" in second
+    assert "`Delivery Date` >= '2026-11-28'" in second
+    mock_client.get_table.assert_called_once_with("proj-1.ds-1.res-1")
+
+
+def test_search_sql_does_not_look_up_schema_when_query_succeeds(
+    mock_client: MagicMock,
+) -> None:
+    backend = _retry_backend(mock_client)
+    mock_client.query.side_effect = [MagicMock(), _ok_job([(1,)])]
+
+    backend.search_sql("""SELECT * FROM "res-1" WHERE "Zone" = '10'""", limit=5)
+
+    mock_client.get_table.assert_not_called()
+    assert mock_client.query.call_count == 2
+
+
+def test_search_sql_keeps_original_error_when_schema_changes_nothing(
+    mock_client: MagicMock,
+) -> None:
+    backend = _retry_backend(mock_client)
+    mock_client.query.side_effect = [MagicMock(), _rejecting_job()]
+
+    with pytest.raises(ValidationError, match="check column names"):
+        backend.search_sql('SELECT nope FROM "res-1"', limit=10)
+    # No second data query: the schema gave the translator nothing to change.
+    assert len(_data_queries(mock_client)) == 1
+
+
+def test_search_sql_keeps_original_error_when_retry_is_rejected_too(
+    mock_client: MagicMock,
+) -> None:
+    backend = _retry_backend(mock_client)
+    mock_client.query.side_effect = [MagicMock(), _rejecting_job(), MagicMock(), _rejecting_job()]
+
+    with pytest.raises(ValidationError, match="check column names"):
+        backend.search_sql("""SELECT * FROM "res-1" WHERE "Zone" = '10'""", limit=10)
+    assert len(_data_queries(mock_client)) == 2
+
+
+def test_search_sql_keeps_original_error_when_schema_lookup_fails(
+    mock_client: MagicMock,
+) -> None:
+    backend = _retry_backend(mock_client)
+    mock_client.get_table.side_effect = RuntimeError("boom")
+    mock_client.query.side_effect = [MagicMock(), _rejecting_job()]
+
+    with pytest.raises(ValidationError, match="check column names"):
+        backend.search_sql("""SELECT * FROM "res-1" WHERE "Zone" = '10'""", limit=10)
+
+
+def test_search_sql_does_not_retry_when_translation_is_disabled(
+    mock_client: MagicMock,
+) -> None:
+    backend = _retry_backend(mock_client)
+    backend.config.BIGQUERY_TRANSLATE_PG_SQL = False
+    mock_client.query.side_effect = [MagicMock(), _rejecting_job()]
+
+    with pytest.raises(ValidationError):
+        backend.search_sql("""SELECT * FROM "res-1" WHERE "Zone" = '10'""", limit=10)
+    mock_client.get_table.assert_not_called()
+
+
+def test_column_types_drops_names_typed_differently_across_tables(
+    mock_client: MagicMock,
+) -> None:
+    backend = _ro_backend(mock_client)
+    tables = {
+        "proj-1.ds-1.a": [_schema_field("Date", "DATE"), _schema_field("n", "INTEGER")],
+        "proj-1.ds-1.b": [_schema_field("Date", "TIMESTAMP")],
+    }
+    mock_client.get_table.side_effect = lambda ref: MagicMock(schema=tables[ref])
+
+    assert backend._column_types(["a", "b"]) == {"n": "INTEGER"}
+
+
+def test_merge_column_types_keeps_agreeing_names() -> None:
+    from datastore.infrastructure.engines.bigquery.lib import merge_column_types
+
+    tables = [
+        MagicMock(schema=[_schema_field("Date", "date"), _schema_field("n", "INTEGER")]),
+        MagicMock(schema=[_schema_field("Date", "DATE"), _schema_field("s", "STRING")]),
+    ]
+
+    assert merge_column_types(tables) == {"Date": "DATE", "n": "INTEGER", "s": "STRING"}

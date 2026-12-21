@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from datastore.core.exceptions import ConflictError
@@ -656,14 +657,57 @@ def strip_limit_offset(sql: str, *, dialect: str = "bigquery") -> str:
     return tree.sql(dialect=dialect)
 
 
+def referenced_table_names(sql: str) -> list[str]:
+    """Names of the tables a user query reads, CTE aliases excluded.
+
+    Parsed as postgres, the dialect users write (`FROM "resource-id"`).
+    Returns `[]` when the SQL does not parse.
+    """
+    import sqlglot
+    from sqlglot import expressions as exp
+
+    try:
+        tree = sqlglot.parse_one(sql, read="postgres")
+    except Exception:
+        return []
+    cte_aliases = {cte.alias_or_name for cte in tree.find_all(exp.CTE) if cte.alias_or_name}
+    names: list[str] = []
+    for table in tree.find_all(exp.Table):
+        if table.name and table.name not in cte_aliases and table.name not in names:
+            names.append(table.name)
+    return names
+
+
+def merge_column_types(tables: Iterable[Any]) -> dict[str, str]:
+    """BigQuery type per column name across `tables` (`bigquery.Table`s).
+
+    The translator matches columns by bare name. A name that carries
+    different types in two of the tables is left out, since it could not
+    tell which type a literal compared with it should take.
+    """
+    types: dict[str, str] = {}
+    conflicting: set[str] = set()
+    for table in tables:
+        for field in table.schema:
+            field_type = str(field.field_type).upper()
+            if types.setdefault(field.name, field_type) != field_type:
+                conflicting.add(field.name)
+    return {name: t for name, t in types.items() if name not in conflicting}
+
+
 def qualify_table_refs(
     sql: str,
     project: str,
     dataset: str,
     *,
     translate: bool = True,
+    column_types: Mapping[str, str] | None = None,
 ) -> str:
     """Rewrite unqualified table refs to `project.dataset.<name>` for BigQuery.
+
+    `column_types` (column name → BigQuery type) is handed to the
+    translator so string literals are coerced to the compared column's
+    type; see `translate.py`.
 
     User SQL refs look like CKAN resource_ids (`FROM "uuid"` /
     `FROM uuid`); we parse as postgres (accepts double-quoted idents)
@@ -685,7 +729,7 @@ def qualify_table_refs(
 
     from datastore.infrastructure.engines.bigquery.translate import translate_pg_to_bq
 
-    translated, notes = translate_pg_to_bq(sql, enabled=translate)
+    translated, notes = translate_pg_to_bq(sql, enabled=translate, column_types=column_types)
     if notes:
         log.debug(
             "pg→bq translation applied (%s): %r → %r",
